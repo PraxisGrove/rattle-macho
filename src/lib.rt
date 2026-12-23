@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-macho`: Pure-Rattle Apple Mach-O 64-bit (`0xFEEDFACF`) & Universal Fat Binary Codec.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Parses 64-bit little-endian Mach-O headers (`MH_MAGIC_64`), load commands (`LC_SEGMENT_64`,
+//!   `LC_UUID`, `LC_MAIN`), and Universal Fat headers (`0xCAFEBABE`)
+//! - Builds minimal valid `arm64`/`x86_64` Mach-O 64-bit executables and multi-arch Universal Fat binaries.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
+pub const FAT_MAGIC: u32 = 0xCAFE_BABE;
+pub const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+pub const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+pub const MH_EXECUTE: u32 = 2;
+pub const LC_SEGMENT_64: u32 = 0x19;
+pub const LC_UUID: u32 = 0x1B;
+pub const LC_MAIN: u32 = 0x8000_0028;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachSegment64 {
+    pub segname: String,
+    pub vmaddr: u64,
+    pub vmsize: u64,
+    pub fileoff: u64,
+    pub filesize: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachO64 {
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    pub filetype: u32,
+    pub flags: u32,
+    pub uuid: Option<[u8; 16]>,
+    pub entryoff: Option<u64>,
+    pub segments: Vec<MachSegment64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FatArch {
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+}
+
+fn rd_u32_le(b: &[u8], off: usize) -> Option<u32> {
+    if off + 4 > b.len() { None } else { Some(u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])) }
+}
+
+fn rd_u64_le(b: &[u8], off: usize) -> Option<u64> {
+    if off + 8 > b.len() {
+        None
+    } else {
+        Some(u64::from_le_bytes([
+            b[off], b[off + 1], b[off + 2], b[off + 3],
+            b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+        ]))
+    }
+}
+
+fn rd_u32_be(b: &[u8], off: usize) -> Option<u32> {
+    if off + 4 > b.len() { None } else { Some(u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])) }
+}
+
+impl MachO64 {
+    /// Parses a 64-bit little-endian Mach-O header and load commands.
+    pub fn parse(bytes: &[u8]) -> Option<MachO64> {
+        if bytes.len() < 32 || rd_u32_le(bytes, 0)? != MH_MAGIC_64 {
+            return None;
+        }
+        let cputype = rd_u32_le(bytes, 4)?;
+        let cpusubtype = rd_u32_le(bytes, 8)?;
+        let filetype = rd_u32_le(bytes, 12)?;
+        let ncmds = rd_u32_le(bytes, 16)? as usize;
+        let sizeofcmds = rd_u32_le(bytes, 20)? as usize;
+        let flags = rd_u32_le(bytes, 24)?;
+        if 32 + sizeofcmds > bytes.len() {
+            return None;
+        }
+
+        let mut off = 32usize;
+        let end = 32 + sizeofcmds;
+        let mut uuid = None;
+        let mut entryoff = None;
+        let mut segments = Vec::new();
+
+        for _ in 0..ncmds {
+            if off + 8 > end {
+                return None;
+            }
+            let cmd = rd_u32_le(bytes, off)?;
+            let cmdsize = rd_u32_le(bytes, off + 4)? as usize;
+            if cmdsize < 8 || off + cmdsize > end {
+                return None;
+            }
+            match cmd {
+                LC_SEGMENT_64 if cmdsize >= 72 => {
+                    let raw = &bytes[off + 8..off + 24];
+                    let nul = raw.iter().position(|&c| c == 0).unwrap_or(16);
+                    segments.push(MachSegment64 {
+                        segname: String::from_utf8_lossy(&raw[..nul]).into_owned(),
+                        vmaddr: rd_u64_le(bytes, off + 24)?,
+                        vmsize: rd_u64_le(bytes, off + 32)?,
+                        fileoff: rd_u64_le(bytes, off + 40)?,
+                        filesize: rd_u64_le(bytes, off + 48)?,
+                    });
+                }
+                LC_UUID if cmdsize >= 24 => {
+                    let mut u = [0u8; 16];
+                    u.copy_from_slice(&bytes[off + 8..off + 24]);
+                    uuid = Some(u);
+                }
+                LC_MAIN if cmdsize >= 24 => {
+                    entryoff = Some(rd_u64_le(bytes, off + 8)?);
+                }
+                _ => {}
+            }
+            off += cmdsize;
+        }
+        Some(MachO64 {
+            cputype,
+            cpusubtype,
+            filetype,
+            flags,
+            uuid,
+            entryoff,
+            segments,
+        })
+    }
+}
+
+/// Builds a minimal valid 64-bit Mach-O binary containing `LC_SEGMENT_64`, `LC_UUID`, and `LC_MAIN`.
+pub fn build_minimal_macho64(
+    cputype: u32,
+    cpusubtype: u32,
+    uuid: [u8; 16],
+    text_code: &[u8],
+) -> Vec<u8> {
+    let seg_cmd_size = 72u32;
+    let uuid_cmd_size = 24u32;
+    let main_cmd_size = 24u32;
+    let sizeofcmds = seg_cmd_size + uuid_cmd_size + main_cmd_size;
+    let entryoff = (32 + sizeofcmds) as u64;
+    let total_size = (entryoff as usize) + text_code.len();
+
+    let mut out = Vec::with_capacity(total_size);
+    // mach_header_64 (32 bytes)
+    out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+    out.extend_from_slice(&cputype.to_le_bytes());
+    out.extend_from_slice(&cpusubtype.to_le_bytes());
+    out.extend_from_slice(&MH_EXECUTE.to_le_bytes());
+    out.extend_from_slice(&3u32.to_le_bytes()); // ncmds
+    out.extend_from_slice(&sizeofcmds.to_le_bytes());
+    out.extend_from_slice(&0x0020_0001u32.to_le_bytes()); // MH_NOUNDEFS | MH_PIE
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+
+    // LC_SEGMENT_64 __TEXT (72 bytes)
+    out.extend_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    out.extend_from_slice(&seg_cmd_size.to_le_bytes());
+    let mut segname = [0u8; 16];
+    segname[..6].copy_from_slice(b"__TEXT");
+    out.extend_from_slice(&segname);
+    out.extend_from_slice(&0x1_0000_0000u64.to_le_bytes()); // vmaddr
+    out.extend_from_slice(&0x4000u64.to_le_bytes()); // vmsize
+    out.extend_from_slice(&0u64.to_le_bytes()); // fileoff
+    out.extend_from_slice(&(total_size as u64).to_le_bytes()); // filesize
+    out.extend_from_slice(&5u32.to_le_bytes()); // maxprot r-x
+    out.extend_from_slice(&5u32.to_le_bytes()); // initprot r-x
+    out.extend_from_slice(&0u32.to_le_bytes()); // nsects
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+
+    // LC_UUID (24 bytes)
+    out.extend_from_slice(&LC_UUID.to_le_bytes());
+    out.extend_from_slice(&uuid_cmd_size.to_le_bytes());
+    out.extend_from_slice(&uuid);
+
+    // LC_MAIN (24 bytes)
+    out.extend_from_slice(&LC_MAIN.to_le_bytes());
+    out.extend_from_slice(&main_cmd_size.to_le_bytes());
+    out.extend_from_slice(&entryoff.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes()); // stacksize
+
+    out.extend_from_slice(text_code);
+    out
+}
+
+/// Builds a Universal Fat Mach-O binary wrapping multiple architecture slices.
+pub fn build_fat_binary(slices: &[(u32, u32, &[u8])]) -> Vec<u8> {
+    let hdr_len = 8 + slices.len() * 20;
+    let align_pow: u32 = 12; // 4096-byte page alignment
+    let page = 1usize << align_pow;
+    let mut cur_off = ((hdr_len + page - 1) / page) * page;
+
+    let mut out = vec![0u8; cur_off];
+    out[0..4].copy_from_slice(&FAT_MAGIC.to_be_bytes());
+    out[4..8].copy_from_slice(&(slices.len() as u32).to_be_bytes());
+
+    for (i, &(cputype, cpusubtype, data)) in slices.iter().enumerate() {
+        let base = 8 + i * 20;
+        out[base..base + 4].copy_from_slice(&cputype.to_be_bytes());
+        out[base + 4..base + 8].copy_from_slice(&cpusubtype.to_be_bytes());
+        out[base + 8..base + 12].copy_from_slice(&(cur_off as u32).to_be_bytes());
+        out[base + 12..base + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        out[base + 16..base + 20].copy_from_slice(&align_pow.to_be_bytes());
+
+        out.resize(cur_off, 0);
+        out.extend_from_slice(data);
+        cur_off = ((out.len() + page - 1) / page) * page;
+    }
+    out
+}
+
+/// Parses Universal Fat Mach-O architecture directory (`0xCAFEBABE`).
+pub fn parse_fat_slices(bytes: &[u8]) -> Option<Vec<FatArch>> {
+    if bytes.len() < 8 || rd_u32_be(bytes, 0)? != FAT_MAGIC {
+        return None;
+    }
+    let n = rd_u32_be(bytes, 4)? as usize;
+    if 8 + n * 20 > bytes.len() {
+        return None;
+    }
+    let mut archs = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = 8 + i * 20;
+        let offset = rd_u32_be(bytes, base + 8)?;
+        let size = rd_u32_be(bytes, base + 12)?;
+        if (offset as usize) + (size as usize) > bytes.len() {
+            return None;
+        }
+        archs.push(FatArch {
+            cputype: rd_u32_be(bytes, base)?,
+            cpusubtype: rd_u32_be(bytes, base + 4)?,
+            offset,
+            size,
+            align: rd_u32_be(bytes, base + 16)?,
+        });
+    }
+    Some(archs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macho64_and_universal_fat_binary_roundtrip() {
+        let uuid_arm = [0x11u8; 16];
+        let uuid_x64 = [0x22u8; 16];
+        let arm_bin = build_minimal_macho64(CPU_TYPE_ARM64, 0, uuid_arm, &[0xc0, 0x03, 0x5f, 0xd6]);
+        let x64_bin = build_minimal_macho64(CPU_TYPE_X86_64, 3, uuid_x64, &[0x31, 0xc0, 0xc3]);
+
+        let parsed_arm = MachO64::parse(&arm_bin).expect("valid arm64 Mach-O");
+        assert_eq!(parsed_arm.cputype, CPU_TYPE_ARM64);
+        assert_eq!(parsed_arm.uuid, Some(uuid_arm));
+        assert_eq!(parsed_arm.segments.len(), 1);
+        assert_eq!(parsed_arm.segments[0].segname, "__TEXT");
+        assert!(parsed_arm.entryoff.is_some());
+
+        let fat = build_fat_binary(&[
+            (CPU_TYPE_ARM64, 0, &arm_bin),
+            (CPU_TYPE_X86_64, 3, &x64_bin),
+        ]);
+        let slices = parse_fat_slices(&fat).expect("valid Fat Mach-O");
+        assert_eq!(slices.len(), 2);
+        let s1 = &fat[slices[1].offset as usize..(slices[1].offset + slices[1].size) as usize];
+        let parsed_x64 = MachO64::parse(s1).expect("valid x86_64 slice");
+        assert_eq!(parsed_x64.cputype, CPU_TYPE_X86_64);
+        assert_eq!(parsed_x64.uuid, Some(uuid_x64));
+    }
+}
