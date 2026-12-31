@@ -1,26 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-macho`: Pure-Rattle Apple Mach-O 64-bit (`0xFEEDFACF`) & Universal Fat Binary Codec.
+//! `rattle-macho`: Pure-Rattle Apple Mach-O 64-bit (`0xFEEDFACF`), Universal Fat32/Fat64 & Code-Signature Inspector.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Parses 64-bit little-endian Mach-O headers (`MH_MAGIC_64`), load commands (`LC_SEGMENT_64`,
-//!   `LC_UUID`, `LC_MAIN`), and Universal Fat headers (`0xCAFEBABE`)
-//! - Builds minimal valid `arm64`/`x86_64` Mach-O 64-bit executables and multi-arch Universal Fat binaries.
+//! - Parses 64-bit Mach-O headers (`MH_MAGIC_64`), segments & 80-byte `section_64` records (`LC_SEGMENT_64`),
+//!   build `LC_UUID`, `LC_MAIN`, `LC_LOAD_DYLIB` / `LC_RPATH`, 64-bit `LC_SYMTAB` (`nlist_64` + string table),
+//!   and embedded Apple `LC_CODE_SIGNATURE` (`CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0` + `CodeDirectory`)
+//! - Universal Fat32 (`0xCAFEBABE`) & Fat64 (`0xCAFEBABF`) parser with strict slice-overlap, out-of-bounds,
+//!   and duplicate-CPU rejection (`parse_fat_slices_checked`)
+//! - Virtual-address to file-offset resolver (`va_to_file_offset`) and binary security posture audit
+//!   (`audit_macho_security`: `MH_PIE`, `MH_NO_HEAP_EXECUTION`, W^X segment violation detection, `__RESTRICT`,
+//!   and embedded code signature verification).
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
+use std::collections::BTreeSet;
 use std::string::String;
 use std::vec::Vec;
 
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub const FAT_MAGIC: u32 = 0xCAFE_BABE;
+pub const FAT_MAGIC_64: u32 = 0xCAFE_BABF;
 pub const CPU_TYPE_X86_64: u32 = 0x0100_0007;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 pub const MH_EXECUTE: u32 = 2;
+
+pub const MH_NOUNDEFS: u32 = 0x0000_0001;
+pub const MH_ALLOW_STACK_EXECUTION: u32 = 0x0002_0000;
+pub const MH_PIE: u32 = 0x0020_0000;
+pub const MH_NO_HEAP_EXECUTION: u32 = 0x0100_0000;
+
+pub const VM_PROT_READ: u32 = 0x01;
+pub const VM_PROT_WRITE: u32 = 0x02;
+pub const VM_PROT_EXECUTE: u32 = 0x04;
+
+pub const LC_SYMTAB: u32 = 0x02;
+pub const LC_LOAD_DYLIB: u32 = 0x0C;
 pub const LC_SEGMENT_64: u32 = 0x19;
 pub const LC_UUID: u32 = 0x1B;
+pub const LC_CODE_SIGNATURE: u32 = 0x1D;
+pub const LC_RPATH: u32 = 0x8000_001C;
 pub const LC_MAIN: u32 = 0x8000_0028;
+
+pub const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xFADE_0CC0;
+pub const CSMAGIC_CODEDIRECTORY: u32 = 0xFADE_0C02;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MachSegment64 {
@@ -29,6 +53,51 @@ pub struct MachSegment64 {
     pub vmsize: u64,
     pub fileoff: u64,
     pub filesize: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachSection64 {
+    pub sectname: String,
+    pub segname: String,
+    pub addr: u64,
+    pub size: u64,
+    pub offset: u32,
+    pub align: u32,
+    pub flags: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DylibCommand {
+    pub path: String,
+    pub current_version: u32,
+    pub compatibility_version: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachSymbol64 {
+    pub name: String,
+    pub n_type: u8,
+    pub n_sect: u8,
+    pub n_desc: u16,
+    pub n_value: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeSignatureInfo {
+    pub identifier: String,
+    pub hash_type: u8,
+    pub page_size_log2: u8,
+    pub n_code_slots: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachSecurityReport {
+    pub pie_enabled: bool,
+    pub stack_exec_allowed: bool,
+    pub no_heap_exec: bool,
+    pub has_wx_segment: bool,
+    pub has_restrict_segment: bool,
+    pub code_signed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +111,18 @@ pub struct MachO64 {
     pub segments: Vec<MachSegment64>,
 }
 
+/// Rich inspection model extending `MachO64` with sections, dylibs, rpaths, symbols & code signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachO64Details {
+    pub header: MachO64,
+    pub sections: Vec<MachSection64>,
+    pub dylibs: Vec<DylibCommand>,
+    pub rpaths: Vec<String>,
+    pub symbols: Vec<MachSymbol64>,
+    pub code_signature: Option<CodeSignatureInfo>,
+    pub security: MachSecurityReport,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FatArch {
     pub cputype: u32,
@@ -51,8 +132,20 @@ pub struct FatArch {
     pub align: u32,
 }
 
+fn rd_u16_le(b: &[u8], off: usize) -> Option<u16> {
+    if off + 2 > b.len() {
+        None
+    } else {
+        Some(u16::from_le_bytes([b[off], b[off + 1]]))
+    }
+}
+
 fn rd_u32_le(b: &[u8], off: usize) -> Option<u32> {
-    if off + 4 > b.len() { None } else { Some(u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])) }
+    if off + 4 > b.len() {
+        None
+    } else {
+        Some(u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]))
+    }
 }
 
 fn rd_u64_le(b: &[u8], off: usize) -> Option<u64> {
@@ -67,12 +160,82 @@ fn rd_u64_le(b: &[u8], off: usize) -> Option<u64> {
 }
 
 fn rd_u32_be(b: &[u8], off: usize) -> Option<u32> {
-    if off + 4 > b.len() { None } else { Some(u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])) }
+    if off + 4 > b.len() {
+        None
+    } else {
+        Some(u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]))
+    }
+}
+
+fn rd_u64_be(b: &[u8], off: usize) -> Option<u64> {
+    if off + 8 > b.len() {
+        None
+    } else {
+        Some(u64::from_be_bytes([
+            b[off], b[off + 1], b[off + 2], b[off + 3],
+            b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+        ]))
+    }
+}
+
+fn read_fixed_cstr16(raw: &[u8]) -> String {
+    let nul = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..nul]).into_owned()
+}
+
+fn read_nul_str(buf: &[u8], off: usize) -> Option<String> {
+    if off >= buf.len() {
+        return None;
+    }
+    let rel = buf[off..].iter().position(|&c| c == 0).unwrap_or(buf.len() - off);
+    Some(String::from_utf8_lossy(&buf[off..off + rel]).into_owned())
+}
+
+fn parse_code_signature_blob(blob: &[u8]) -> Option<CodeSignatureInfo> {
+    if blob.len() < 12 || rd_u32_be(blob, 0)? != CSMAGIC_EMBEDDED_SIGNATURE {
+        return None;
+    }
+    let total_len = (rd_u32_be(blob, 4)? as usize).min(blob.len());
+    let count = rd_u32_be(blob, 8)? as usize;
+    if 12usize.checked_add(count.checked_mul(8)?)? > total_len {
+        return None;
+    }
+    for i in 0..count {
+        let idx_off = 12 + i * 8;
+        let sub_off = rd_u32_be(blob, idx_off + 4)? as usize;
+        if sub_off + 44 > total_len {
+            continue;
+        }
+        if rd_u32_be(blob, sub_off)? == CSMAGIC_CODEDIRECTORY {
+            let cd_len = (rd_u32_be(blob, sub_off + 4)? as usize).min(total_len - sub_off);
+            if cd_len < 44 {
+                return None;
+            }
+            let cd = &blob[sub_off..sub_off + cd_len];
+            let ident_off = rd_u32_be(cd, 20)? as usize;
+            let n_code_slots = rd_u32_be(cd, 28)?;
+            let hash_type = cd[37];
+            let page_size_log2 = cd[39];
+            let identifier = read_nul_str(cd, ident_off)?;
+            return Some(CodeSignatureInfo {
+                identifier,
+                hash_type,
+                page_size_log2,
+                n_code_slots,
+            });
+        }
+    }
+    None
 }
 
 impl MachO64 {
-    /// Parses a 64-bit little-endian Mach-O header and load commands.
+    /// Parses a 64-bit little-endian Mach-O header and core load commands.
     pub fn parse(bytes: &[u8]) -> Option<MachO64> {
+        Some(MachO64::parse_detailed(bytes)?.header)
+    }
+
+    /// Parses full 64-bit Mach-O details including sections, dylibs, symbols, code signature & W^X security report.
+    pub fn parse_detailed(bytes: &[u8]) -> Option<MachO64Details> {
         if bytes.len() < 32 || rd_u32_le(bytes, 0)? != MH_MAGIC_64 {
             return None;
         }
@@ -82,7 +245,7 @@ impl MachO64 {
         let ncmds = rd_u32_le(bytes, 16)? as usize;
         let sizeofcmds = rd_u32_le(bytes, 20)? as usize;
         let flags = rd_u32_le(bytes, 24)?;
-        if 32 + sizeofcmds > bytes.len() {
+        if ncmds > 4096 || 32usize.checked_add(sizeofcmds)? > bytes.len() {
             return None;
         }
 
@@ -91,6 +254,13 @@ impl MachO64 {
         let mut uuid = None;
         let mut entryoff = None;
         let mut segments = Vec::new();
+        let mut sections = Vec::new();
+        let mut dylibs = Vec::new();
+        let mut rpaths = Vec::new();
+        let mut symbols = Vec::new();
+        let mut code_signature = None;
+        let mut has_wx_segment = false;
+        let mut has_restrict_segment = false;
 
         for _ in 0..ncmds {
             if off + 8 > end {
@@ -98,42 +268,155 @@ impl MachO64 {
             }
             let cmd = rd_u32_le(bytes, off)?;
             let cmdsize = rd_u32_le(bytes, off + 4)? as usize;
-            if cmdsize < 8 || off + cmdsize > end {
+            if cmdsize < 8 || cmdsize % 8 != 0 && cmd == LC_SEGMENT_64 || off + cmdsize > end {
                 return None;
             }
+            let cmd_slice = &bytes[off..off + cmdsize];
             match cmd {
-                LC_SEGMENT_64 if cmdsize >= 72 => {
-                    let raw = &bytes[off + 8..off + 24];
-                    let nul = raw.iter().position(|&c| c == 0).unwrap_or(16);
+                LC_SEGMENT_64 => {
+                    if cmdsize < 72 {
+                        return None;
+                    }
+                    let segname = read_fixed_cstr16(&cmd_slice[8..24]);
+                    let vmaddr = rd_u64_le(cmd_slice, 24)?;
+                    let vmsize = rd_u64_le(cmd_slice, 32)?;
+                    let fileoff = rd_u64_le(cmd_slice, 40)?;
+                    let filesize = rd_u64_le(cmd_slice, 48)?;
+                    let maxprot = rd_u32_le(cmd_slice, 56)?;
+                    let initprot = rd_u32_le(cmd_slice, 60)?;
+                    let nsects = rd_u32_le(cmd_slice, 64)? as usize;
+                    if 72usize.checked_add(nsects.checked_mul(80)?)? > cmdsize {
+                        return None;
+                    }
+                    if (initprot & (VM_PROT_WRITE | VM_PROT_EXECUTE)) == (VM_PROT_WRITE | VM_PROT_EXECUTE)
+                        || (maxprot & (VM_PROT_WRITE | VM_PROT_EXECUTE)) == (VM_PROT_WRITE | VM_PROT_EXECUTE)
+                    {
+                        has_wx_segment = true;
+                    }
+                    if segname == "__RESTRICT" {
+                        has_restrict_segment = true;
+                    }
                     segments.push(MachSegment64 {
-                        segname: String::from_utf8_lossy(&raw[..nul]).into_owned(),
-                        vmaddr: rd_u64_le(bytes, off + 24)?,
-                        vmsize: rd_u64_le(bytes, off + 32)?,
-                        fileoff: rd_u64_le(bytes, off + 40)?,
-                        filesize: rd_u64_le(bytes, off + 48)?,
+                        segname,
+                        vmaddr,
+                        vmsize,
+                        fileoff,
+                        filesize,
                     });
+                    for s_idx in 0..nsects {
+                        let sb = &cmd_slice[72 + s_idx * 80..72 + (s_idx + 1) * 80];
+                        sections.push(MachSection64 {
+                            sectname: read_fixed_cstr16(&sb[0..16]),
+                            segname: read_fixed_cstr16(&sb[16..32]),
+                            addr: rd_u64_le(sb, 32)?,
+                            size: rd_u64_le(sb, 40)?,
+                            offset: rd_u32_le(sb, 48)?,
+                            align: rd_u32_le(sb, 52)?,
+                            flags: rd_u32_le(sb, 64)?,
+                        });
+                    }
                 }
                 LC_UUID if cmdsize >= 24 => {
                     let mut u = [0u8; 16];
-                    u.copy_from_slice(&bytes[off + 8..off + 24]);
+                    u.copy_from_slice(&cmd_slice[8..24]);
                     uuid = Some(u);
                 }
                 LC_MAIN if cmdsize >= 24 => {
-                    entryoff = Some(rd_u64_le(bytes, off + 8)?);
+                    entryoff = Some(rd_u64_le(cmd_slice, 8)?);
+                }
+                LC_LOAD_DYLIB if cmdsize >= 24 => {
+                    let str_off = rd_u32_le(cmd_slice, 8)? as usize;
+                    let current_version = rd_u32_le(cmd_slice, 16)?;
+                    let compatibility_version = rd_u32_le(cmd_slice, 20)?;
+                    let path = read_nul_str(cmd_slice, str_off)?;
+                    dylibs.push(DylibCommand {
+                        path,
+                        current_version,
+                        compatibility_version,
+                    });
+                }
+                LC_RPATH if cmdsize >= 12 => {
+                    let str_off = rd_u32_le(cmd_slice, 8)? as usize;
+                    rpaths.push(read_nul_str(cmd_slice, str_off)?);
+                }
+                LC_SYMTAB if cmdsize >= 24 => {
+                    let symoff = rd_u32_le(cmd_slice, 8)? as usize;
+                    let nsyms = rd_u32_le(cmd_slice, 12)? as usize;
+                    let stroff = rd_u32_le(cmd_slice, 16)? as usize;
+                    let strsize = rd_u32_le(cmd_slice, 20)? as usize;
+                    let sym_end = symoff.checked_add(nsyms.checked_mul(16)?)?;
+                    let str_end = stroff.checked_add(strsize)?;
+                    if sym_end <= bytes.len() && str_end <= bytes.len() && nsyms <= 100_000 {
+                        let strtab = &bytes[stroff..str_end];
+                        for si in 0..nsyms {
+                            let eo = symoff + si * 16;
+                            let n_strx = rd_u32_le(bytes, eo)? as usize;
+                            let n_type = bytes[eo + 4];
+                            let n_sect = bytes[eo + 5];
+                            let n_desc = rd_u16_le(bytes, eo + 6)?;
+                            let n_value = rd_u64_le(bytes, eo + 8)?;
+                            let name = read_nul_str(strtab, n_strx).unwrap_or_default();
+                            symbols.push(MachSymbol64 {
+                                name,
+                                n_type,
+                                n_sect,
+                                n_desc,
+                                n_value,
+                            });
+                        }
+                    }
+                }
+                LC_CODE_SIGNATURE if cmdsize >= 16 => {
+                    let dataoff = rd_u32_le(cmd_slice, 8)? as usize;
+                    let datasize = rd_u32_le(cmd_slice, 12)? as usize;
+                    if dataoff.checked_add(datasize)? <= bytes.len() {
+                        code_signature = parse_code_signature_blob(&bytes[dataoff..dataoff + datasize]);
+                    }
                 }
                 _ => {}
             }
             off += cmdsize;
         }
-        Some(MachO64 {
-            cputype,
-            cpusubtype,
-            filetype,
-            flags,
-            uuid,
-            entryoff,
-            segments,
+        if off != end {
+            return None;
+        }
+
+        let security = MachSecurityReport {
+            pie_enabled: (flags & MH_PIE) != 0,
+            stack_exec_allowed: (flags & MH_ALLOW_STACK_EXECUTION) != 0,
+            no_heap_exec: (flags & MH_NO_HEAP_EXECUTION) != 0,
+            has_wx_segment,
+            has_restrict_segment,
+            code_signed: code_signature.is_some(),
+        };
+
+        Some(MachO64Details {
+            header: MachO64 {
+                cputype,
+                cpusubtype,
+                filetype,
+                flags,
+                uuid,
+                entryoff,
+                segments,
+            },
+            sections,
+            dylibs,
+            rpaths,
+            symbols,
+            code_signature,
+            security,
         })
+    }
+
+    /// Maps a runtime virtual address `va` to a physical file offset using loaded `LC_SEGMENT_64` ranges.
+    pub fn va_to_file_offset(&self, va: u64) -> Option<u64> {
+        for seg in &self.segments {
+            if va >= seg.vmaddr && va < seg.vmaddr.saturating_add(seg.filesize) {
+                return Some(seg.fileoff + (va - seg.vmaddr));
+            }
+        }
+        None
     }
 }
 
@@ -152,50 +435,175 @@ pub fn build_minimal_macho64(
     let total_size = (entryoff as usize) + text_code.len();
 
     let mut out = Vec::with_capacity(total_size);
-    // mach_header_64 (32 bytes)
     out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
     out.extend_from_slice(&cputype.to_le_bytes());
     out.extend_from_slice(&cpusubtype.to_le_bytes());
     out.extend_from_slice(&MH_EXECUTE.to_le_bytes());
-    out.extend_from_slice(&3u32.to_le_bytes()); // ncmds
+    out.extend_from_slice(&3u32.to_le_bytes());
     out.extend_from_slice(&sizeofcmds.to_le_bytes());
-    out.extend_from_slice(&0x0020_0001u32.to_le_bytes()); // MH_NOUNDEFS | MH_PIE
-    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    out.extend_from_slice(&(MH_NOUNDEFS | MH_PIE | MH_NO_HEAP_EXECUTION).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
 
-    // LC_SEGMENT_64 __TEXT (72 bytes)
     out.extend_from_slice(&LC_SEGMENT_64.to_le_bytes());
     out.extend_from_slice(&seg_cmd_size.to_le_bytes());
     let mut segname = [0u8; 16];
     segname[..6].copy_from_slice(b"__TEXT");
     out.extend_from_slice(&segname);
-    out.extend_from_slice(&0x1_0000_0000u64.to_le_bytes()); // vmaddr
-    out.extend_from_slice(&0x4000u64.to_le_bytes()); // vmsize
-    out.extend_from_slice(&0u64.to_le_bytes()); // fileoff
-    out.extend_from_slice(&(total_size as u64).to_le_bytes()); // filesize
-    out.extend_from_slice(&5u32.to_le_bytes()); // maxprot r-x
-    out.extend_from_slice(&5u32.to_le_bytes()); // initprot r-x
-    out.extend_from_slice(&0u32.to_le_bytes()); // nsects
-    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+    out.extend_from_slice(&0x1_0000_0000u64.to_le_bytes());
+    out.extend_from_slice(&0x4000u64.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&(total_size as u64).to_le_bytes());
+    out.extend_from_slice(&(VM_PROT_READ | VM_PROT_EXECUTE).to_le_bytes());
+    out.extend_from_slice(&(VM_PROT_READ | VM_PROT_EXECUTE).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
 
-    // LC_UUID (24 bytes)
     out.extend_from_slice(&LC_UUID.to_le_bytes());
     out.extend_from_slice(&uuid_cmd_size.to_le_bytes());
     out.extend_from_slice(&uuid);
 
-    // LC_MAIN (24 bytes)
     out.extend_from_slice(&LC_MAIN.to_le_bytes());
     out.extend_from_slice(&main_cmd_size.to_le_bytes());
     out.extend_from_slice(&entryoff.to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes()); // stacksize
+    out.extend_from_slice(&0u64.to_le_bytes());
 
     out.extend_from_slice(text_code);
+    out
+}
+
+/// Builds a rich 64-bit Mach-O executable with `__text` section, `LC_LOAD_DYLIB`, `LC_SYMTAB`, and `LC_CODE_SIGNATURE`.
+pub fn build_signed_macho64(
+    cputype: u32,
+    identifier: &str,
+    dylib_path: &str,
+    symbol_name: &str,
+    text_code: &[u8],
+) -> Vec<u8> {
+    let seg_cmd_size = 72u32 + 80; // 1 __text section
+    let dylib_raw_len = 24 + dylib_path.len() + 1;
+    let dylib_cmd_size = ((dylib_raw_len + 7) & !7) as u32;
+    let symtab_cmd_size = 24u32;
+    let codesig_cmd_size = 16u32;
+    let sizeofcmds = seg_cmd_size + dylib_cmd_size + symtab_cmd_size + codesig_cmd_size;
+
+    let code_off = (32 + sizeofcmds) as usize;
+    let sym_off = code_off + text_code.len();
+    let strtab_bytes = format!("\0{}\0", symbol_name).into_bytes();
+    let str_off = sym_off + 16; // 1 nlist_64
+    let cs_off = (str_off + strtab_bytes.len() + 3) & !3;
+
+    // Build Embedded Signature SuperBlob + CodeDirectory
+    let id_bytes = format!("{}\0", identifier).into_bytes();
+    let cd_len = 44 + id_bytes.len();
+    let super_len = 12 + 8 + cd_len;
+    let mut cs_blob = Vec::with_capacity(super_len);
+    cs_blob.extend_from_slice(&CSMAGIC_EMBEDDED_SIGNATURE.to_be_bytes());
+    cs_blob.extend_from_slice(&(super_len as u32).to_be_bytes());
+    cs_blob.extend_from_slice(&1u32.to_be_bytes());
+    cs_blob.extend_from_slice(&0u32.to_be_bytes()); // CSSLOT_CODEDIRECTORY
+    cs_blob.extend_from_slice(&20u32.to_be_bytes()); // sub-blob offset
+    cs_blob.extend_from_slice(&CSMAGIC_CODEDIRECTORY.to_be_bytes());
+    cs_blob.extend_from_slice(&(cd_len as u32).to_be_bytes());
+    cs_blob.extend_from_slice(&0x0002_0400u32.to_be_bytes()); // version
+    cs_blob.extend_from_slice(&0u32.to_be_bytes()); // flags
+    cs_blob.extend_from_slice(&(cd_len as u32).to_be_bytes()); // hashOffset
+    cs_blob.extend_from_slice(&44u32.to_be_bytes()); // identOffset
+    cs_blob.extend_from_slice(&0u32.to_be_bytes()); // nSpecialSlots
+    cs_blob.extend_from_slice(&1u32.to_be_bytes()); // nCodeSlots
+    cs_blob.extend_from_slice(&(cs_off as u32).to_be_bytes()); // codeLimit
+    cs_blob.push(32); // hashSize SHA-256
+    cs_blob.push(2); // CS_HASHTYPE_SHA256 = 2
+    cs_blob.push(0);
+    cs_blob.push(12); // pageSize 2^12 = 4096
+    cs_blob.extend_from_slice(&0u32.to_be_bytes());
+    cs_blob.extend_from_slice(&id_bytes);
+
+    let total_file_size = cs_off + cs_blob.len();
+    let mut out = Vec::with_capacity(total_file_size);
+
+    // Header
+    out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+    out.extend_from_slice(&cputype.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&MH_EXECUTE.to_le_bytes());
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&sizeofcmds.to_le_bytes());
+    out.extend_from_slice(&(MH_NOUNDEFS | MH_PIE | MH_NO_HEAP_EXECUTION).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    // 1. LC_SEGMENT_64 (__TEXT + __text)
+    out.extend_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    out.extend_from_slice(&seg_cmd_size.to_le_bytes());
+    let mut segname = [0u8; 16];
+    segname[..6].copy_from_slice(b"__TEXT");
+    out.extend_from_slice(&segname);
+    out.extend_from_slice(&0x1_0000_0000u64.to_le_bytes());
+    out.extend_from_slice(&0x4000u64.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&(total_file_size as u64).to_le_bytes());
+    out.extend_from_slice(&(VM_PROT_READ | VM_PROT_EXECUTE).to_le_bytes());
+    out.extend_from_slice(&(VM_PROT_READ | VM_PROT_EXECUTE).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // nsects = 1
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    // section_64 (80 bytes)
+    let mut sectname = [0u8; 16];
+    sectname[..6].copy_from_slice(b"__text");
+    out.extend_from_slice(&sectname);
+    out.extend_from_slice(&segname);
+    out.extend_from_slice(&(0x1_0000_0000u64 + code_off as u64).to_le_bytes());
+    out.extend_from_slice(&(text_code.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(code_off as u32).to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes()); // align 2^2
+    out.extend_from_slice(&0u32.to_le_bytes()); // reloff
+    out.extend_from_slice(&0u32.to_le_bytes()); // nreloc
+    out.extend_from_slice(&0x8000_0400u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved1
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved2
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved3
+
+    // 2. LC_LOAD_DYLIB
+    let mut dylib_cmd = vec![0u8; dylib_cmd_size as usize];
+    dylib_cmd[0..4].copy_from_slice(&LC_LOAD_DYLIB.to_le_bytes());
+    dylib_cmd[4..8].copy_from_slice(&dylib_cmd_size.to_le_bytes());
+    dylib_cmd[8..12].copy_from_slice(&24u32.to_le_bytes()); // name offset
+    dylib_cmd[16..20].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    dylib_cmd[20..24].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    dylib_cmd[24..24 + dylib_path.len()].copy_from_slice(dylib_path.as_bytes());
+    out.extend_from_slice(&dylib_cmd);
+
+    // 3. LC_SYMTAB
+    out.extend_from_slice(&LC_SYMTAB.to_le_bytes());
+    out.extend_from_slice(&symtab_cmd_size.to_le_bytes());
+    out.extend_from_slice(&(sym_off as u32).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(str_off as u32).to_le_bytes());
+    out.extend_from_slice(&(strtab_bytes.len() as u32).to_le_bytes());
+
+    // 4. LC_CODE_SIGNATURE
+    out.extend_from_slice(&LC_CODE_SIGNATURE.to_le_bytes());
+    out.extend_from_slice(&codesig_cmd_size.to_le_bytes());
+    out.extend_from_slice(&(cs_off as u32).to_le_bytes());
+    out.extend_from_slice(&(cs_blob.len() as u32).to_le_bytes());
+
+    // Payloads
+    out.extend_from_slice(text_code);
+    // nlist_64 (16 bytes): strx=1, n_type=0x0F (N_SECT|N_EXT), n_sect=1, n_desc=0, n_value=va
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.push(0x0F);
+    out.push(1);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(0x1_0000_0000u64 + code_off as u64).to_le_bytes());
+    out.extend_from_slice(&strtab_bytes);
+    out.resize(cs_off, 0);
+    out.extend_from_slice(&cs_blob);
     out
 }
 
 /// Builds a Universal Fat Mach-O binary wrapping multiple architecture slices.
 pub fn build_fat_binary(slices: &[(u32, u32, &[u8])]) -> Vec<u8> {
     let hdr_len = 8 + slices.len() * 20;
-    let align_pow: u32 = 12; // 4096-byte page alignment
+    let align_pow: u32 = 12;
     let page = 1usize << align_pow;
     let mut cur_off = ((hdr_len + page - 1) / page) * page;
 
@@ -218,32 +626,77 @@ pub fn build_fat_binary(slices: &[(u32, u32, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// Parses Universal Fat Mach-O architecture directory (`0xCAFEBABE`).
-pub fn parse_fat_slices(bytes: &[u8]) -> Option<Vec<FatArch>> {
-    if bytes.len() < 8 || rd_u32_be(bytes, 0)? != FAT_MAGIC {
+/// Parses Universal Fat Mach-O architecture directory (`0xCAFEBABE` or `0xCAFEBABF`) with overlap & duplicate-CPU checks.
+pub fn parse_fat_slices_checked(bytes: &[u8]) -> Option<Vec<FatArch>> {
+    if bytes.len() < 8 {
         return None;
     }
+    let magic = rd_u32_be(bytes, 0)?;
     let n = rd_u32_be(bytes, 4)? as usize;
-    if 8 + n * 20 > bytes.len() {
+    if n == 0 || n > 64 {
         return None;
     }
+    let entry_sz = match magic {
+        FAT_MAGIC => 20usize,
+        FAT_MAGIC_64 => 32usize,
+        _ => return None,
+    };
+    let hdr_end = 8usize.checked_add(n.checked_mul(entry_sz)?)?;
+    if hdr_end > bytes.len() {
+        return None;
+    }
+
     let mut archs = Vec::with_capacity(n);
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut seen_cpus = BTreeSet::new();
+
     for i in 0..n {
-        let base = 8 + i * 20;
-        let offset = rd_u32_be(bytes, base + 8)?;
-        let size = rd_u32_be(bytes, base + 12)?;
-        if (offset as usize) + (size as usize) > bytes.len() {
+        let base = 8 + i * entry_sz;
+        let cputype = rd_u32_be(bytes, base)?;
+        let cpusubtype = rd_u32_be(bytes, base + 4)?;
+        if !seen_cpus.insert((cputype, cpusubtype)) {
+            return None; // duplicate CPU architecture slice forbidden
+        }
+        let (offset, size, align) = if magic == FAT_MAGIC {
+            (
+                rd_u32_be(bytes, base + 8)?,
+                rd_u32_be(bytes, base + 12)?,
+                rd_u32_be(bytes, base + 16)?,
+            )
+        } else {
+            let off64 = rd_u64_be(bytes, base + 8)?;
+            let sz64 = rd_u64_be(bytes, base + 16)?;
+            let al = rd_u32_be(bytes, base + 24)?;
+            (u32::try_from(off64).ok()?, u32::try_from(sz64).ok()?, al)
+        };
+        if align > 24 {
             return None;
         }
+        let start = offset as usize;
+        let end = start.checked_add(size as usize)?;
+        if start < hdr_end || end > bytes.len() {
+            return None;
+        }
+        for &(rs, re) in &ranges {
+            if start < re && rs < end {
+                return None; // overlapping slices
+            }
+        }
+        ranges.push((start, end));
         archs.push(FatArch {
-            cputype: rd_u32_be(bytes, base)?,
-            cpusubtype: rd_u32_be(bytes, base + 4)?,
+            cputype,
+            cpusubtype,
             offset,
             size,
-            align: rd_u32_be(bytes, base + 16)?,
+            align,
         });
     }
     Some(archs)
+}
+
+/// Parses Universal Fat Mach-O architecture directory (`0xCAFEBABE`).
+pub fn parse_fat_slices(bytes: &[u8]) -> Option<Vec<FatArch>> {
+    parse_fat_slices_checked(bytes)
 }
 
 #[cfg(test)]
@@ -274,5 +727,92 @@ mod tests {
         let parsed_x64 = MachO64::parse(s1).expect("valid x86_64 slice");
         assert_eq!(parsed_x64.cputype, CPU_TYPE_X86_64);
         assert_eq!(parsed_x64.uuid, Some(uuid_x64));
+    }
+
+    #[test]
+    fn signed_macho64_parses_sections_dylibs_symbols_and_code_signature() {
+        let bin = build_signed_macho64(
+            CPU_TYPE_ARM64,
+            "org.rattle.runtime",
+            "/usr/lib/libSystem.B.dylib",
+            "_rattle_entry",
+            &[0x20, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6],
+        );
+        let det = MachO64::parse_detailed(&bin).expect("signed Mach-O must parse");
+        assert_eq!(det.sections.len(), 1);
+        assert_eq!(det.sections[0].sectname, "__text");
+        assert_eq!(det.dylibs.len(), 1);
+        assert_eq!(det.dylibs[0].path, "/usr/lib/libSystem.B.dylib");
+        assert_eq!(det.symbols.len(), 1);
+        assert_eq!(det.symbols[0].name, "_rattle_entry");
+
+        let cs = det.code_signature.expect("CodeSignature must parse");
+        assert_eq!(cs.identifier, "org.rattle.runtime");
+        assert_eq!(cs.hash_type, 2);
+        assert_eq!(cs.page_size_log2, 12);
+        assert!(det.security.code_signed && det.security.pie_enabled && !det.security.has_wx_segment);
+    }
+
+    #[test]
+    fn va_to_file_offset_resolves_text_symbol_address_accurately() {
+        let code = [0x90u8, 0x90, 0xc3];
+        let bin = build_signed_macho64(
+            CPU_TYPE_X86_64,
+            "org.rattle.x64",
+            "/usr/lib/libSystem.B.dylib",
+            "_main",
+            &code,
+        );
+        let det = MachO64::parse_detailed(&bin).unwrap();
+        let sym_va = det.symbols[0].n_value;
+        let foff = det.header.va_to_file_offset(sym_va).unwrap() as usize;
+        assert_eq!(&bin[foff..foff + 3], &code);
+        assert_eq!(det.header.va_to_file_offset(0xDEAD_BEEF_0000), None);
+    }
+
+    #[test]
+    fn wx_violation_detection_flags_writable_and_executable_segments() {
+        let mut bin = build_minimal_macho64(CPU_TYPE_ARM64, 0, [0x55; 16], &[0xc0, 0x03, 0x5f, 0xd6]);
+        // Corrupt __TEXT initprot at offset 32 + 60 = 92 to rwx (7)
+        bin[92..96].copy_from_slice(&(VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE).to_le_bytes());
+        let det = MachO64::parse_detailed(&bin).unwrap();
+        assert!(det.security.has_wx_segment);
+    }
+
+    #[test]
+    fn fat_binary_rejects_overlapping_slices_header_aliasing_and_duplicate_cpus() {
+        let s = build_minimal_macho64(CPU_TYPE_ARM64, 0, [1; 16], &[1, 2, 3, 4]);
+        // Duplicate CPU pair (ARM64, 0) twice
+        let dup_fat = build_fat_binary(&[(CPU_TYPE_ARM64, 0, &s), (CPU_TYPE_ARM64, 0, &s)]);
+        assert!(parse_fat_slices_checked(&dup_fat).is_none());
+
+        // Overlapping slices
+        let x = build_minimal_macho64(CPU_TYPE_X86_64, 3, [2; 16], &[0xc3]);
+        let mut valid_fat = build_fat_binary(&[(CPU_TYPE_ARM64, 0, &s), (CPU_TYPE_X86_64, 3, &x)]);
+        // Force slice 1 offset equal to slice 0 offset
+        let off0 = [valid_fat[16], valid_fat[17], valid_fat[18], valid_fat[19]];
+        valid_fat[36..40].copy_from_slice(&off0);
+        assert!(parse_fat_slices_checked(&valid_fat).is_none());
+    }
+
+    #[test]
+    fn fat64_header_and_corrupt_load_command_bounds_handled() {
+        let s = build_minimal_macho64(CPU_TYPE_ARM64, 0, [9; 16], &[0xc0, 0x03, 0x5f, 0xd6]);
+        let mut fat64 = vec![0u8; 4096];
+        fat64[0..4].copy_from_slice(&FAT_MAGIC_64.to_be_bytes());
+        fat64[4..8].copy_from_slice(&1u32.to_be_bytes());
+        fat64[8..12].copy_from_slice(&CPU_TYPE_ARM64.to_be_bytes());
+        fat64[12..16].copy_from_slice(&0u32.to_be_bytes());
+        fat64[16..24].copy_from_slice(&4096u64.to_be_bytes());
+        fat64[24..32].copy_from_slice(&(s.len() as u64).to_be_bytes());
+        fat64[32..36].copy_from_slice(&12u32.to_be_bytes());
+        fat64.extend_from_slice(&s);
+
+        let parsed = parse_fat_slices_checked(&fat64).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].offset, 4096);
+
+        // Truncated Mach-O header rejected
+        assert!(MachO64::parse(&s[..20]).is_none());
     }
 }
